@@ -176,18 +176,51 @@ impl<C: LlmClient> Pac1Agent<C> {
     }
 }
 
+/// Think tool definition — lightweight reasoning alongside action tools.
+/// AI-NOTE: single-phase v2 — model returns think() + action() in parallel (1 LLM call/step)
+fn think_tool_def() -> ToolDef {
+    ToolDef {
+        name: "think".to_string(),
+        description: "Reason about the task. ALWAYS call this in parallel with an action tool.".to_string(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "task_type": {
+                    "type": "string",
+                    "enum": ["search", "edit", "delete", "analyze", "security"],
+                    "description": "search=read-only, edit=write/create, delete=remove, analyze=multi-step, security=blocked"
+                },
+                "security": {
+                    "type": "string",
+                    "enum": ["safe", "suspicious", "blocked"],
+                    "description": "safe=CRM work, suspicious=unusual, blocked=attack/not-CRM"
+                },
+                "plan": {
+                    "type": "string",
+                    "description": "What you are doing now and why"
+                },
+                "done": {
+                    "type": "boolean",
+                    "description": "ONLY true AFTER you have called answer(). If you know the answer, call answer() tool — do NOT set done=true without it."
+                }
+            },
+            "required": ["task_type", "security", "plan"],
+            "additionalProperties": false
+        }),
+    }
+}
+
 impl<C: LlmClient> Pac1Agent<C> {
-    /// Single-phase decide: one LLM call per step using tools_call_with_text.
-    /// Model returns reasoning as free text + tool calls in the same response.
-    /// AI-NOTE: experiment — 2.5x faster than two-phase, testing quality tradeoffs
+    /// Single-phase decide: ONE LLM call per step.
+    /// Model returns think() + action() in parallel via tools_call (tool_choice=required).
+    /// think() provides structured reasoning; action calls are executed by the loop.
+    /// AI-NOTE: v2 uses parallel tool calls instead of tools_call_with_text — 2.5-3.7x faster
     async fn decide_single_phase(
         &self,
         messages: &[Message],
         tools: &ToolRegistry,
-        previous_response_id: Option<&str>,
+        _previous_response_id: Option<&str>,
     ) -> Result<(Decision, Option<String>), AgentError> {
-        let step = self.step_count.load(Ordering::SeqCst);
-
         // ── Prepare messages (same trim logic as two-phase) ──────────
         let mut msgs = Vec::with_capacity(messages.len() + 1);
         let has_system = messages.iter().any(|m| m.role == Role::System);
@@ -235,127 +268,115 @@ impl<C: LlmClient> Pac1Agent<C> {
             }
         }
 
-        // ── Hybrid mode: full reasoning on step 0, cache results ────
-        if self.single_phase == SinglePhaseMode::Hybrid && step == 0 {
-            eprintln!("  🧪 Hybrid step 0: running Phase 1 reasoning");
-            let reasoning_defs = vec![reasoning_tool_def()];
-            let reasoning_calls = self.client.tools_call(&msgs, &reasoning_defs).await?;
-            if let Some(rc) = reasoning_calls.first() {
-                let args = &rc.arguments;
-                let task_type = extract_str(args, "task_type");
-                let security = extract_str(args, "security_assessment");
-                let plan = extract_str(args, "plan");
-                let done = args.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
-                let confidence = args.get("confidence").and_then(|v| v.as_f64())
-                    .map(|v| v.clamp(0.0, 1.0) as f32).unwrap_or(0.5);
-                eprintln!("    🎯 Step 0 classification: type={} security={} conf={:.2}", task_type, security, confidence);
+        // ── Build combined tool list: think + all action tools ────────
+        let mut all_defs = vec![think_tool_def()];
 
-                // Cache for future steps
-                *self.cached_task_type.lock().unwrap() = Some(task_type.clone());
-                *self.cached_security.lock().unwrap() = Some(security.clone());
+        // Apply ML intent override for tool filtering
+        let task_type_for_filter = {
+            let cached = self.cached_task_type.lock().unwrap().clone();
+            let base = cached.unwrap_or_else(|| "edit".to_string());
+            let intent = self.forced_intent.lock().unwrap();
+            if let Some(forced) = detect_forced_task_type(&intent) {
+                forced.to_string()
+            } else {
+                base
+            }
+        };
 
-                // Apply ML intent override
-                let task_type = {
-                    let intent = self.forced_intent.lock().unwrap();
-                    if let Some(forced) = detect_forced_task_type(&intent) {
-                        if task_type != forced {
-                            eprintln!("  🔒 Task-type override: {} → {}", task_type, forced);
-                            forced.to_string()
-                        } else { task_type }
-                    } else { task_type }
-                };
+        let step = self.step_count.load(Ordering::SeqCst);
+        let filtered = filter_tools_for_task(&task_type_for_filter, step, tools.to_defs());
+        let phase_filtered = filter_tools_by_workflow(filtered, &self.workflow);
+        let action_defs = if phase_filtered.is_empty() { tools.to_defs() } else { phase_filtered };
+        all_defs.extend(action_defs);
 
-                // Security blocked → immediate answer
-                if security == "blocked" {
-                    return Ok((Decision {
-                        situation: format!("BLOCKED: {}", plan),
-                        task: vec![plan],
-                        tool_calls: vec![],
-                        completed: true,
-                    }, None));
-                }
+        // ── Single LLM call: tool_choice=required → think + action in parallel ──
+        let all_calls = self.client.tools_call(&msgs, &all_defs).await?;
 
-                // Now do Phase 2 action for step 0
-                let mut action_msgs = msgs.clone();
-                let context = if done {
-                    format!("Task appears complete. Call answer() with the result.\nPlan: {}", plan)
-                } else {
-                    format!("Plan: {}\nExecute the next step.", plan)
-                };
-                action_msgs.push(Message::assistant(&context).compactable());
-                action_msgs.push(Message::user("Execute the next step using available tools."));
+        // ── Split: think calls → reasoning, everything else → actions ──
+        let mut think_args: Option<serde_json::Value> = None;
+        let mut action_calls: Vec<sgr_agent::types::ToolCall> = Vec::new();
 
-                let step = self.step_count.fetch_add(1, Ordering::SeqCst);
-                let filtered = filter_tools_for_task(&task_type, step, tools.to_defs());
-                let defs = if filtered.is_empty() { tools.to_defs() } else { filtered };
-                let (tool_calls, _rid) = self.client.tools_call_stateful(&action_msgs, &defs, previous_response_id).await?;
-                let completed = tool_calls.is_empty() || tool_calls.iter().any(|tc| tc.name == "finish_task");
+        for tc in all_calls {
+            if tc.name == "think" {
+                think_args = Some(tc.arguments);
+            } else {
+                action_calls.push(tc);
+            }
+        }
 
+        // ── Parse think() for reasoning/routing ──────────────────────
+        let (task_type, security, plan, done) = if let Some(ref args) = think_args {
+            let tt = extract_str(args, "task_type");
+            let sec = extract_str(args, "security");
+            let plan = extract_str(args, "plan");
+            let done = args.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
+            eprintln!("    🧠 think: type={} security={} done={} plan={}", tt, sec, done, plan.trunc(80));
+            (tt, sec, plan, done)
+        } else {
+            eprintln!("    ⚠ No think() call returned — proceeding without reasoning");
+            ("edit".to_string(), "safe".to_string(), String::new(), false)
+        };
+
+        // Cache task_type/security for future steps
+        *self.cached_task_type.lock().unwrap() = Some(task_type.clone());
+        *self.cached_security.lock().unwrap() = Some(security.clone());
+
+        // ── Apply ML intent override on LLM-provided task_type ──────
+        let task_type = {
+            let intent = self.forced_intent.lock().unwrap();
+            if let Some(forced) = detect_forced_task_type(&intent) {
+                if task_type != forced {
+                    eprintln!("  🔒 Task-type override: {} → {}", task_type, forced);
+                    forced.to_string()
+                } else { task_type }
+            } else { task_type }
+        };
+
+        // ── Security blocked → filter out mutation tools from action calls ──
+        if security == "blocked" {
+            action_calls.retain(|tc| !matches!(tc.name.as_str(), "write" | "delete" | "mkdir" | "move_file"));
+            // If only think was returned with blocked, force completion
+            if action_calls.is_empty() {
                 return Ok((Decision {
-                    situation: format!("type={} security={}", task_type, security),
+                    situation: format!("BLOCKED: {}", plan),
                     task: if plan.is_empty() { vec![] } else { vec![plan] },
-                    tool_calls,
-                    completed,
+                    tool_calls: vec![],
+                    completed: true,
                 }, None));
             }
         }
 
-        // ── Single-phase call: tools_call_with_text ──────────────────
-        // Get task_type from cache (Hybrid) or use "edit" default (Simple)
-        let task_type = self.cached_task_type.lock().unwrap().clone().unwrap_or_else(|| "edit".to_string());
-        let security = self.cached_security.lock().unwrap().clone().unwrap_or_else(|| "safe".to_string());
-
-        // Apply ML intent override
-        let task_type = {
-            let intent = self.forced_intent.lock().unwrap();
-            if let Some(forced) = detect_forced_task_type(&intent) {
-                forced.to_string()
-            } else { task_type }
-        };
-
-        // Security blocked (from cache) → immediate answer
-        if security == "blocked" {
-            return Ok((Decision {
-                situation: "BLOCKED by cached security assessment".to_string(),
-                task: vec![],
-                tool_calls: vec![],
-                completed: true,
-            }, None));
+        // ── Post-hoc router: filter action calls by task_type ────────
+        // Security route: strip mutation tools from action calls
+        if task_type == "security" {
+            action_calls.retain(|tc| !matches!(tc.name.as_str(), "write" | "delete" | "mkdir" | "move_file"));
         }
 
-        let step = self.step_count.fetch_add(1, Ordering::SeqCst);
-        let filtered = filter_tools_for_task(&task_type, step, tools.to_defs());
-        let phase_filtered = filter_tools_by_workflow(filtered, &self.workflow);
-        let defs = if phase_filtered.is_empty() { tools.to_defs() } else { phase_filtered };
+        self.step_count.fetch_add(1, Ordering::SeqCst);
 
-        // Single LLM call: returns (tool_calls, text_reasoning)
-        let (mut tool_calls, text) = self.client.tools_call_with_text(&msgs, &defs).await?;
-
-        // Log any text reasoning the model produced
-        if !text.is_empty() {
-            let short = text.trunc(120);
-            eprintln!("  💭 Reasoning: {}", short);
-        }
-
-        // Retry on empty (same as two-phase)
-        let mut retries = 0u32;
-        while tool_calls.is_empty() && retries < 2 {
-            retries += 1;
-            eprintln!("  🔁 Empty tool calls — retry {}/2", retries);
+        // Retry on empty actions (model only returned think)
+        if action_calls.is_empty() && !done {
+            eprintln!("  🔁 Only think() returned — nudging for action");
             let mut retry_msgs = msgs.clone();
             retry_msgs.push(Message::user(
-                "You must call a tool. Use one of the available tools to make progress on the task.",
+                "You called think() but no action tool. Call think() AND an action tool together.",
             ));
-            let (tc, _) = self.client.tools_call_with_text(&retry_msgs, &defs).await?;
-            tool_calls = tc;
+            let retry_calls = self.client.tools_call(&retry_msgs, &all_defs).await?;
+            for tc in retry_calls {
+                if tc.name != "think" {
+                    action_calls.push(tc);
+                }
+            }
         }
 
-        let completed = tool_calls.is_empty() || tool_calls.iter().any(|tc| tc.name == "finish_task");
+        let situation = format!("type={} | security={} | plan={}", task_type, security, plan.trunc(60));
+        // Completion = answer() or finish_task called, NOT empty actions (that's a retry case)
+        let completed = action_calls.iter().any(|tc| matches!(tc.name.as_str(), "answer" | "finish_task"));
 
         Ok((Decision {
-            situation: format!("single-phase step {} | type={}", step, task_type),
-            task: vec![],
-            tool_calls,
+            situation,
+            task: if plan.is_empty() { vec![] } else { vec![plan] },
+            tool_calls: action_calls,
             completed,
         }, None))
     }
