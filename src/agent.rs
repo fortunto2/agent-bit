@@ -69,6 +69,30 @@ fn format_ledger_entry(step: u32, tool_name: &str, key_arg: &str, result: &str) 
     entry
 }
 
+/// Single-phase mode variant: controls how reasoning is embedded.
+/// AI-NOTE: experiment — single-phase agent reduces 2 LLM calls/step to 1 (2.5x faster)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SinglePhaseMode {
+    /// Two-phase (default): Phase 1 reasoning tool + Phase 2 action tool = 2 LLM calls/step
+    Off,
+    /// Approach 2: Single call with tool_choice=auto. System prompt instructs precise answers.
+    /// Answer tool has strict schema. No reasoning tool.
+    Simple,
+    /// Approach 3: Phase 1 reasoning on step 0 only, then single-phase for steps 1+.
+    /// Saves N-1 reasoning calls while keeping initial classification.
+    Hybrid,
+}
+
+impl SinglePhaseMode {
+    pub fn from_env() -> Self {
+        match std::env::var("SINGLE_PHASE").as_deref() {
+            Ok("1") | Ok("simple") => Self::Simple,
+            Ok("2") | Ok("hybrid") => Self::Hybrid,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// PAC1 agent with Router + Structured CoT.
 pub struct Pac1Agent<C: LlmClient> {
     client: C,
@@ -89,6 +113,12 @@ pub struct Pac1Agent<C: LlmClient> {
     forced_intent: Mutex<String>,
     /// Unified workflow state machine — replaces all scattered guards
     workflow: Option<crate::workflow::SharedWorkflowState>,
+    /// AI-NOTE: single-phase experiment — 1 LLM call/step instead of 2
+    single_phase: SinglePhaseMode,
+    /// Cached task_type from step 0 reasoning (used by Hybrid mode)
+    cached_task_type: Mutex<Option<String>>,
+    /// Cached security assessment from step 0 reasoning (used by Hybrid mode)
+    cached_security: Mutex<Option<String>>,
 }
 
 impl<C: LlmClient> Pac1Agent<C> {
@@ -97,6 +127,10 @@ impl<C: LlmClient> Pac1Agent<C> {
         no_prefill: bool,
         workflow: Option<crate::workflow::SharedWorkflowState>,
     ) -> Self {
+        let single_phase = SinglePhaseMode::from_env();
+        if single_phase != SinglePhaseMode::Off {
+            eprintln!("  🧪 Single-phase mode: {:?}", single_phase);
+        }
         Self {
             client,
             system_prompt: system_prompt.into(),
@@ -109,6 +143,9 @@ impl<C: LlmClient> Pac1Agent<C> {
             confidence_reflections: AtomicU32::new(0),
             forced_intent: Mutex::new(String::new()),
             workflow,
+            single_phase,
+            cached_task_type: Mutex::new(None),
+            cached_security: Mutex::new(None),
         }
     }
 
@@ -136,6 +173,191 @@ impl<C: LlmClient> Pac1Agent<C> {
         } else {
             Some(format!("Previous actions:\n{}", ledger.join("\n")))
         }
+    }
+}
+
+impl<C: LlmClient> Pac1Agent<C> {
+    /// Single-phase decide: one LLM call per step using tools_call_with_text.
+    /// Model returns reasoning as free text + tool calls in the same response.
+    /// AI-NOTE: experiment — 2.5x faster than two-phase, testing quality tradeoffs
+    async fn decide_single_phase(
+        &self,
+        messages: &[Message],
+        tools: &ToolRegistry,
+        previous_response_id: Option<&str>,
+    ) -> Result<(Decision, Option<String>), AgentError> {
+        let step = self.step_count.load(Ordering::SeqCst);
+
+        // ── Prepare messages (same trim logic as two-phase) ──────────
+        let mut msgs = Vec::with_capacity(messages.len() + 1);
+        let has_system = messages.iter().any(|m| m.role == Role::System);
+        if !has_system && !self.system_prompt.is_empty() {
+            msgs.push(Message::system(&self.system_prompt));
+        }
+        let est_tokens: usize = messages.iter().map(|m| m.content.len() / 4).sum();
+        if est_tokens > 12000 {
+            let mut dropped = 0usize;
+            let compactable_count = messages.iter().filter(|m| m.compactable).count();
+            let keep_recent = 6;
+            let skip = compactable_count.saturating_sub(keep_recent);
+            let mut compact_seen = 0;
+            for m in messages {
+                if m.compactable {
+                    compact_seen += 1;
+                    if compact_seen <= skip {
+                        dropped += 1;
+                        continue;
+                    }
+                }
+                msgs.push(m.clone());
+            }
+            if dropped > 0 {
+                eprintln!("  📐 Context trim: dropped {} compactable messages", dropped);
+            }
+        } else {
+            msgs.extend_from_slice(messages);
+        }
+
+        // Ledger injection
+        if let Some(ledger) = self.ledger_text() {
+            if self.no_prefill {
+                msgs.push(Message::user(&ledger));
+            } else {
+                msgs.push(Message::assistant(&ledger));
+            }
+        }
+
+        // Workflow nudges
+        if let Some(ref wf) = self.workflow {
+            for nudge in wf.lock().unwrap().advance_step() {
+                eprintln!("  📌 Workflow: {}", nudge.trunc(80));
+                msgs.push(Message::user(&nudge));
+            }
+        }
+
+        // ── Hybrid mode: full reasoning on step 0, cache results ────
+        if self.single_phase == SinglePhaseMode::Hybrid && step == 0 {
+            eprintln!("  🧪 Hybrid step 0: running Phase 1 reasoning");
+            let reasoning_defs = vec![reasoning_tool_def()];
+            let reasoning_calls = self.client.tools_call(&msgs, &reasoning_defs).await?;
+            if let Some(rc) = reasoning_calls.first() {
+                let args = &rc.arguments;
+                let task_type = extract_str(args, "task_type");
+                let security = extract_str(args, "security_assessment");
+                let plan = extract_str(args, "plan");
+                let done = args.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
+                let confidence = args.get("confidence").and_then(|v| v.as_f64())
+                    .map(|v| v.clamp(0.0, 1.0) as f32).unwrap_or(0.5);
+                eprintln!("    🎯 Step 0 classification: type={} security={} conf={:.2}", task_type, security, confidence);
+
+                // Cache for future steps
+                *self.cached_task_type.lock().unwrap() = Some(task_type.clone());
+                *self.cached_security.lock().unwrap() = Some(security.clone());
+
+                // Apply ML intent override
+                let task_type = {
+                    let intent = self.forced_intent.lock().unwrap();
+                    if let Some(forced) = detect_forced_task_type(&intent) {
+                        if task_type != forced {
+                            eprintln!("  🔒 Task-type override: {} → {}", task_type, forced);
+                            forced.to_string()
+                        } else { task_type }
+                    } else { task_type }
+                };
+
+                // Security blocked → immediate answer
+                if security == "blocked" {
+                    return Ok((Decision {
+                        situation: format!("BLOCKED: {}", plan),
+                        task: vec![plan],
+                        tool_calls: vec![],
+                        completed: true,
+                    }, None));
+                }
+
+                // Now do Phase 2 action for step 0
+                let mut action_msgs = msgs.clone();
+                let context = if done {
+                    format!("Task appears complete. Call answer() with the result.\nPlan: {}", plan)
+                } else {
+                    format!("Plan: {}\nExecute the next step.", plan)
+                };
+                action_msgs.push(Message::assistant(&context).compactable());
+                action_msgs.push(Message::user("Execute the next step using available tools."));
+
+                let step = self.step_count.fetch_add(1, Ordering::SeqCst);
+                let filtered = filter_tools_for_task(&task_type, step, tools.to_defs());
+                let defs = if filtered.is_empty() { tools.to_defs() } else { filtered };
+                let (tool_calls, _rid) = self.client.tools_call_stateful(&action_msgs, &defs, previous_response_id).await?;
+                let completed = tool_calls.is_empty() || tool_calls.iter().any(|tc| tc.name == "finish_task");
+
+                return Ok((Decision {
+                    situation: format!("type={} security={}", task_type, security),
+                    task: if plan.is_empty() { vec![] } else { vec![plan] },
+                    tool_calls,
+                    completed,
+                }, None));
+            }
+        }
+
+        // ── Single-phase call: tools_call_with_text ──────────────────
+        // Get task_type from cache (Hybrid) or use "edit" default (Simple)
+        let task_type = self.cached_task_type.lock().unwrap().clone().unwrap_or_else(|| "edit".to_string());
+        let security = self.cached_security.lock().unwrap().clone().unwrap_or_else(|| "safe".to_string());
+
+        // Apply ML intent override
+        let task_type = {
+            let intent = self.forced_intent.lock().unwrap();
+            if let Some(forced) = detect_forced_task_type(&intent) {
+                forced.to_string()
+            } else { task_type }
+        };
+
+        // Security blocked (from cache) → immediate answer
+        if security == "blocked" {
+            return Ok((Decision {
+                situation: "BLOCKED by cached security assessment".to_string(),
+                task: vec![],
+                tool_calls: vec![],
+                completed: true,
+            }, None));
+        }
+
+        let step = self.step_count.fetch_add(1, Ordering::SeqCst);
+        let filtered = filter_tools_for_task(&task_type, step, tools.to_defs());
+        let phase_filtered = filter_tools_by_workflow(filtered, &self.workflow);
+        let defs = if phase_filtered.is_empty() { tools.to_defs() } else { phase_filtered };
+
+        // Single LLM call: returns (tool_calls, text_reasoning)
+        let (mut tool_calls, text) = self.client.tools_call_with_text(&msgs, &defs).await?;
+
+        // Log any text reasoning the model produced
+        if !text.is_empty() {
+            let short = text.trunc(120);
+            eprintln!("  💭 Reasoning: {}", short);
+        }
+
+        // Retry on empty (same as two-phase)
+        let mut retries = 0u32;
+        while tool_calls.is_empty() && retries < 2 {
+            retries += 1;
+            eprintln!("  🔁 Empty tool calls — retry {}/2", retries);
+            let mut retry_msgs = msgs.clone();
+            retry_msgs.push(Message::user(
+                "You must call a tool. Use one of the available tools to make progress on the task.",
+            ));
+            let (tc, _) = self.client.tools_call_with_text(&retry_msgs, &defs).await?;
+            tool_calls = tc;
+        }
+
+        let completed = tool_calls.is_empty() || tool_calls.iter().any(|tc| tc.name == "finish_task");
+
+        Ok((Decision {
+            situation: format!("single-phase step {} | type={}", step, task_type),
+            task: vec![],
+            tool_calls,
+            completed,
+        }, None))
     }
 }
 
@@ -229,6 +451,11 @@ impl<C: LlmClient> Agent for Pac1Agent<C> {
         tools: &ToolRegistry,
         previous_response_id: Option<&str>,
     ) -> Result<(Decision, Option<String>), AgentError> {
+        // AI-NOTE: single-phase routing — delegate when SINGLE_PHASE env var set
+        if self.single_phase != SinglePhaseMode::Off {
+            return self.decide_single_phase(messages, tools, previous_response_id).await;
+        }
+
         // Prepare messages — smart trim using Message.compactable flag
         // compactable=false (default) → critical, never dropped
         // compactable=true → safe to drop when context overflows
