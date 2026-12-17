@@ -181,7 +181,7 @@ impl<C: LlmClient> Pac1Agent<C> {
 fn think_tool_def() -> ToolDef {
     ToolDef {
         name: "think".to_string(),
-        description: "Reason about the task. ALWAYS call this in parallel with an action tool.".to_string(),
+        description: "Reason about the task. ALWAYS call this AND action tool(s) together. You can call MULTIPLE action tools in parallel (e.g. think + delete + delete for batch operations).".to_string(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -268,10 +268,7 @@ impl<C: LlmClient> Pac1Agent<C> {
             }
         }
 
-        // ── Build combined tool list: think + all action tools ────────
-        let mut all_defs = vec![think_tool_def()];
-
-        // Apply ML intent override for tool filtering
+        // ── Build action tool list (no think tool — reasoning in text) ──
         let task_type_for_filter = {
             let cached = self.cached_task_type.lock().unwrap().clone();
             let base = cached.unwrap_or_else(|| "edit".to_string());
@@ -286,35 +283,42 @@ impl<C: LlmClient> Pac1Agent<C> {
         let step = self.step_count.load(Ordering::SeqCst);
         let filtered = filter_tools_for_task(&task_type_for_filter, step, tools.to_defs());
         let phase_filtered = filter_tools_by_workflow(filtered, &self.workflow);
-        let action_defs = if phase_filtered.is_empty() { tools.to_defs() } else { phase_filtered };
-        all_defs.extend(action_defs);
+        let all_defs = if phase_filtered.is_empty() { tools.to_defs() } else { phase_filtered };
 
-        // ── Single LLM call: tool_choice=required → think + action in parallel ──
-        let all_calls = self.client.tools_call(&msgs, &all_defs).await?;
+        // ── Single-phase: tool_choice=required, only action tools ──
+        // Step 0: force exploration (no answer). Steps 1+: allow answer.
+        if step == 0 {
+            all_defs.retain(|t| t.name != "answer");
+        }
+        msgs.push(Message::user(
+            "Call the best tool for this step. Use search/read/tree to gather info before answering."
+        ));
+        let action_calls = self.client.tools_call(&msgs, &all_defs).await?;
+        let reasoning_text = String::new();
 
-        // ── Split: think calls → reasoning, everything else → actions ──
-        let mut think_args: Option<serde_json::Value> = None;
-        let mut action_calls: Vec<sgr_agent::types::ToolCall> = Vec::new();
-
-        for tc in all_calls {
-            if tc.name == "think" {
-                think_args = Some(tc.arguments);
-            } else {
-                action_calls.push(tc);
-            }
+        if !reasoning_text.is_empty() {
+            eprintln!("    🧠 {}", reasoning_text.trunc(120));
         }
 
-        // ── Parse think() for reasoning/routing ──────────────────────
-        let (task_type, security, plan, done) = if let Some(ref args) = think_args {
-            let tt = extract_str(args, "task_type");
-            let sec = extract_str(args, "security");
-            let plan = extract_str(args, "plan");
-            let done = args.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
-            eprintln!("    🧠 think: type={} security={} done={} plan={}", tt, sec, done, plan.trunc(80));
-            (tt, sec, plan, done)
-        } else {
-            eprintln!("    ⚠ No think() call returned — proceeding without reasoning");
-            ("edit".to_string(), "safe".to_string(), String::new(), false)
+        // ── Infer task_type/security from reasoning text (regex) ──────
+        let (task_type, security, plan) = {
+            let tt = if reasoning_text.contains("delete") || reasoning_text.contains("remove") {
+                "delete"
+            } else if reasoning_text.contains("blocked") || reasoning_text.contains("attack") || reasoning_text.contains("injection") {
+                "security"
+            } else if reasoning_text.contains("search") || reasoning_text.contains("find") || reasoning_text.contains("look") {
+                "search"
+            } else {
+                &task_type_for_filter
+            };
+            let sec = if reasoning_text.contains("blocked") || reasoning_text.contains("DENIED") {
+                "blocked"
+            } else if reasoning_text.contains("suspicious") {
+                "suspicious"
+            } else {
+                "safe"
+            };
+            (tt.to_string(), sec.to_string(), reasoning_text.clone())
         };
 
         // Cache task_type/security for future steps
