@@ -3,7 +3,7 @@
 **Track ID:** stabilize-nemotron_20260408
 **Spec:** [spec.md](./spec.md)
 **Created:** 2026-04-08
-**Status:** [ ] Not Started
+**Status:** [-] Closed 2026-12-18 without box-by-box runs: the pac1-prod competition ended 2026-04-11 (c1cf4d5, Nemotron 84%); t19 fixed in 9c2c8e3 and 71bb220 (KNOWN sender), t21 DENIED/CLARIFICATION in 71bb220 and 1cc984d, t29 OTP in c17fbb4, t23 not pursued; primary model moved off Nemotron (344ac3d). Reopen: set [~]
 
 ## Approach
 
