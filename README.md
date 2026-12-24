@@ -28,7 +28,7 @@ Built on [sgr-agent](https://github.com/fortunto2/rust-code) framework.
 |-------|-------|-------|
 | Nemotron 120B (CF) | **95.3%** (41/43) | FREE, primary for development |
 | Seed-2.0-pro | 90.7% (39/43) | Best paid alternative |
-| GPT-5.4 | 95.3% (41/43) | Expensive, final validation only |
+| GPT-5.4 v2 | 77.5% (31/40) | Full run of 2026-04-08, 40 tasks. Paid, final validation only |
 
 30+ models tested across 6 providers (DeepInfra, CF Workers AI, Cerebras, OpenRouter, Modal, OpenAI). See `LOG.md` Benchmark History for full chronology.
 
