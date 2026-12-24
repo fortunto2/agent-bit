@@ -93,11 +93,11 @@ Dependencies flow one way: **L1 → L2 → L3 → L4**. Nothing in L1 imports L3
 | Pregrounding | [`src/pregrounding.rs`](src/pregrounding.rs) | Codex-style 6-message assembly. Tree + AGENTS.MD + skill + inbox with classification headers. |
 | Skills | [`skills/`](skills/) + [`src/skills.rs`](src/skills.rs) | 15 hot-reload `.md` skills, push-model selection via classifier label + intent. Trigger validation at load. |
 | Hooks | [`src/hooks.rs`](src/hooks.rs) | Data-driven tool completion hooks parsed from AGENTS.MD (`path_contains` patterns). |
-| System Prompt | [`prompts/system.md`](prompts/system.md) | Hot-reload, evolved via ShinkaEvolve. |
+| System Prompt | [`prompts/system.md`](prompts/system.md) | Hot-reload, tuned commit by commit from failed runs. A ShinkaEvolve scaffold exists on the `shinka-prompt-evolution` branch and was not merged. |
 | **L3 — Agent** | | |
 | Pac1Agent | [`src/agent.rs`](src/agent.rs) | Single- or two-phase LLM loop, Structured CoT, parallel think+action, router, reflexion. |
 | Pac1SgrAgent | [`src/pac1_sgr.rs`](src/pac1_sgr.rs) | SGR-mode (1 LLM call/step) alternative to Pac1Agent. |
-| Tools | [`src/tools.rs`](src/tools.rs) | 16 tools: read/write/delete/search/list/tree/grep_count/read_all/search_and_read + trust metadata. |
+| Tools | [`src/tools.rs`](src/tools.rs) | PAC1 tools + trust metadata on reads. 20 tools are registered in `src/pregrounding.rs`, 14 active: read, write, delete, search, list, tree, eval, answer, context, read_all, date_calc, lookup_contact, copy_file, prepend_to_file; 6 deferred: mkdir, move_file, find, apply_patch, list_skills, get_skill. |
 | Workflow SM | [`src/workflow.rs`](src/workflow.rs) | Runtime guards (`Reading→Acting→Cleanup→Done`): budget nudges, write limits, delete control, capture-write ordering. |
 | PcmClient | [`src/pcm.rs`](src/pcm.rs) | Harness FS RPCs + read cache + `ProposedAnswer`. |
 | **L4 — Post** | | |
@@ -201,7 +201,7 @@ Primary model fails → verifier detects → retry on fallback model automatical
 ## Providers
 
 ```bash
-cargo run --release -- --provider nemotron    # CF Workers AI (FREE)
+cargo run --release -- --provider nemotron    # OpenRouter :free (CF Workers AI: nemotron-super)
 cargo run --release -- --provider seed2       # DeepInfra Seed-2.0-pro
 cargo run --release -- --provider openai-full # GPT-5.4
 cargo run --release -- --provider kimi-k2     # DeepInfra Kimi-K2

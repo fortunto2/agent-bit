@@ -104,7 +104,7 @@ src/intent_classify.rs -- LLM intent fallback (schema auto-built from Intent::wi
 # L3 — Agent loop (LLM-driven)
 src/agent.rs         -- Pac1Agent (two-phase + single-phase, parallel think+action FC)
 src/pac1_sgr.rs      -- Pac1SgrAgent (SGR mode, 1 LLM call/step, typed by Intent)
-src/tools.rs         -- 16 Tools (13 base + read_all, search_and_read, grep_count) + trust metadata
+src/tools.rs         -- PAC1 tools + trust metadata. Registry (14 active + 6 deferred) is in pregrounding.rs
 src/workflow.rs      -- WorkflowState SM: Reading→Acting→Cleanup→Done + pre_action guards
 src/pcm.rs           -- PcmRuntime client (11 file-system RPCs + read cache + ProposedAnswer)
 src/bitgn.rs         -- HarnessService client (Connect-RPC/JSON)
@@ -214,10 +214,10 @@ Replaces 5 scattered guards with one SM. Tracks agent progress during execution.
 
 **Phases:** `Reading → Acting → Cleanup → Done`
 - `advance_step()` → budget/write/capture-delete nudges
-- `pre_action(tool, path)` → Block/Warn/Allow (policy + capture guard + delete guard)
+- `pre_action(tool, path)` → Block/Warn/Allow (policy, security threat, outbox limit, capture order, answer checks)
 - `post_action(tool, path)` → phase transitions + hook messages
 - `verification_only` flag → ZERO file changes (OTP oracle)
-- `allows_delete` → instruction must mention delete/remove/discard/capture
+- `allows_delete` → always true since the instruction-keyword guard was removed; `policy.rs` still protects system files
 
 **Key rule: Block > Warn** — Nemotron ignores warnings, obeys blocks.
 
@@ -228,7 +228,7 @@ Replaces hardcoded `examples_for_class()` with file-based SKILL.md files. Uses `
 **Push model:** classifier label + intent → skill selection → inject into `{examples}` placeholder.
 **Hybrid fallback:** agent can call `list_skills` / `get_skill` tools mid-task to switch workflows.
 
-**Directory:** `skills/` (14 skills, hot-reloadable — edit .md, no rebuild needed)
+**Directory:** `skills/` (15 skills, hot-reloadable — edit .md, no rebuild needed)
 ```
 skills/
 ├── crm-default/SKILL.md       — general workspace (email, contacts, cross-account, multi-inbox)
@@ -244,6 +244,7 @@ skills/
 ├── followup-reschedule/SKILL.md — reschedule dates in accounts + reminders
 ├── invoice-creation/SKILL.md  — create typed invoice JSON
 ├── purchase-ops/SKILL.md      — fix purchase ID prefix regression
+├── nora-migration/SKILL.md    — prepend queue frontmatter to docs for NORA migration
 └── finance-query/SKILL.md     — bills, invoices, spend, revenue queries
 ```
 
@@ -267,7 +268,7 @@ WORKFLOW:
 4. Fallback: crm-default
 
 **Self-correcting classification** (agent tools):
-- `list_skills` — lists all 13 skills with descriptions
+- `list_skills` — lists all skills with descriptions
 - `get_skill(name)` — loads full skill instructions mid-task
 - Both from `sgr_agent::{ListSkillsTool, GetSkillTool}`
 
@@ -356,13 +357,13 @@ Fallback to compiled-in `SYSTEM_PROMPT_V2` if file not found.
 
 ### Batch Tools (efficiency)
 
-Three tools reduce multi-step operations to single calls:
+Tools that reduce multi-step operations to single calls:
 - `read_all(path)` — list + read ALL files in directory (batch for small dirs)
-- `search_and_read(pattern, path)` — search + read first match (saves 1 call per lookup)
-- `grep_count(pattern, path)` — count lines matching regex (no read + count manually)
+- `search(...)` — appends file content (first 200 lines each) when ≤10 files match
+- `search_and_read` and `grep_count` are still defined in `src/tools.rs` but no longer registered
 - Trust metadata on every read: `[path | trusted/untrusted]` header
 
-Result: t01 48→4 tool calls. All batch tools added to `filter_tools_for_task` allow-lists.
+Result: t01 48→4 tool calls. `filter_tools_for_task` has no allow-lists now: it only removes write/delete/mkdir/move_file for "security".
 
 ### Read Cache (src/pcm.rs)
 
@@ -613,7 +614,7 @@ Agent uses two-phase function calling: Phase 1 = reasoning tool (8-field schema 
 
 | Model | Provider | t01 | t16 | Speed | Status |
 |-------|----------|-----|-----|-------|--------|
-| Nemotron 120B | CF Workers AI | ✅ | ✅ | 47s | **primary (FREE)** |
+| Nemotron 120B | CF Workers AI (`nemotron` has pointed to OpenRouter since 2026-04-17) | ✅ | ✅ | 47s | **primary (FREE)** |
 | GPT-5.4 | OpenAI | ✅ | ✅ | ~30s | paid, final validation only |
 | MiniMax M2.5 | DeepInfra | ✅ | ✅ | 39s | **best backup ($0.27/M)** |
 | Seed-2.0-pro | DeepInfra | ✅ | ✅ | 106s | **10/10 sample, $0.35/M** |
@@ -665,17 +666,17 @@ Results tracked in `benchmarks/runs/`. Detailed evolution log in `LOG.md`.
 Plans live in `docs/plan/{trackId}/` (spec.md + plan.md). Use `/solo:build {trackId}` to execute.
 
 **Cost policy — save OpenAI credits:**
-- **Primary models: Nemotron + Gemma 4** (both free via CF Workers AI). Use for ALL development and testing.
-- **Gemma 4 26B** (`--provider gemma4`): faster than Nemotron, comparable quality. Use for quick validation.
+- **Primary models: Nemotron + Gemma 4** (both free: `nemotron` via OpenRouter `:free`, `cf-gemma4` via CF Workers AI). Use for ALL development and testing.
+- **Gemma 4 26B** (`--provider cf-gemma4`): faster than Nemotron, comparable quality. Use for quick validation.
 - **OpenAI (GPT-5.4/mini): ONLY for final validation** — max 1-2 runs per session, not for iteration.
-- `make task T=tXX` — defaults to Nemotron. `make task T=tXX PROVIDER=gemma4` for quick checks.
+- `make task T=tXX` — defaults to Nemotron. `make task T=tXX PROVIDER=cf-gemma4` for quick checks.
 - Never run `make full PROVIDER=openai-full` — too expensive.
 
 **Verification after every code change:**
 ```bash
 cargo test                              # unit tests must pass
 make task T=tXX                         # verify + save logs + dump PCM data
-make task T=tXX PROVIDER=gemma4         # cross-validate on Gemma 4 (FREE, faster)
+make task T=tXX PROVIDER=cf-gemma4      # cross-validate on Gemma 4 (FREE, faster)
 make task T=tXX PROVIDER=openai-full    # ONLY for final validation (costs money)
 ```
 
